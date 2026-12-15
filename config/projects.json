@@ -1,0 +1,74 @@
+{
+  "listenDefault": "58091",
+  "sharedDir": "files",
+  "defaults": { "ADMIN_USERNAME": "admin" },
+  "limits": {
+    "totalMB": 230,
+    "idleSeconds": 240,
+    "startTimeoutSeconds": 30,
+    "stopGraceSeconds": 10,
+    "crashLimit": 3,
+    "crashWindowSeconds": 60,
+    "crashCooldownSeconds": 300,
+    "allowSingleOverLimit": true
+  },
+  "groups": {
+    "music": { "memoryMB": 60 },
+    "files": { "memoryMB": 90 },
+    "ntfy": { "memoryMB": 60 }
+  },
+  "projects": [
+    {
+      "name": "songloft",
+      "enabled": true,
+      "group": "music",
+      "port": 14580,
+      "route": "/music",
+      "ignore": ["/music/api/v1/playlists/favorites/changes", "/music/api/v1/media-players/events"],
+      "requireEnv": { "ADMIN_PASSWORD": 8 },
+      "args": ["-port", "14580"],
+      "env": { "LISTEN_PORT": "14580", "BASE_PATH": "/music", "GOGC": "50" },
+      "files": { "music": "music" },
+      "symlinks": { "data": "." }
+    },
+    {
+      "name": "filebrowser",
+      "enabled": true,
+      "group": "files",
+      "port": 18081,
+      "route": "/files",
+      "ignore": ["/files/api/events", "/files/api/tools/file-watcher/sse"],
+      "requireEnv": { "ADMIN_PASSWORD": 8 },
+      "args": ["-c", "${RUN}/filebrowser/config.yaml"],
+      "env": { "GOGC": "50" },
+      "dirs": ["tmp"],
+      "templates": { "filebrowser.yaml.tmpl": "config.yaml" }
+    },
+    {
+      "name": "ntfy",
+      "enabled": true,
+      "group": "ntfy",
+      "port": 14590,
+      "route": "/",
+      "wake": ["/"],
+      "wakeWithAuth": true,
+      "ignoreRegex": ["^/[^/]+/(json|sse|ws|raw)$"],
+      "requireEnv": { "ADMIN_PASSWORD": 8, "NTFY_BASE_URL": 8 },
+      "args": ["serve"],
+      "env": {
+        "NTFY_LISTEN_HTTP": "127.0.0.1:14590",
+        "NTFY_CACHE_FILE": "${DATA}/ntfy/cache.db",
+        "NTFY_AUTH_FILE": "${DATA}/ntfy/user.db",
+        "NTFY_AUTH_DEFAULT_ACCESS": "deny-all",
+        "NTFY_ATTACHMENT_CACHE_DIR": "${DATA}/ntfy/attachments",
+        "NTFY_BEHIND_PROXY": "true",
+        "NTFY_PASSWORD": "${ADMIN_PASSWORD}",
+        "GOGC": "50"
+      },
+      "postStart": [
+        ["user", "add", "--role=admin", "--ignore-exists", "${ADMIN_USERNAME}"],
+        ["user", "change-pass", "${ADMIN_USERNAME}"]
+      ]
+    }
+  ]
+}

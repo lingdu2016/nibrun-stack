@@ -1,0 +1,744 @@
+// 按需启动器:访问时启动,闲置停止,内存超限时停掉最久没用的组。
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"html"
+	"log"
+	"net"
+	"net/http"
+	"net/http/httputil"
+	"net/url"
+	"os"
+	"os/exec"
+	"os/signal"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"text/template"
+	"time"
+)
+
+type Config struct {
+	ListenDefault string            `json:"listenDefault"`
+	SharedDir     string            `json:"sharedDir"`
+	Defaults      map[string]string `json:"defaults"`
+	Limits        struct {
+		TotalMB              int  `json:"totalMB"`
+		IdleSeconds          int  `json:"idleSeconds"`
+		StartTimeoutSeconds  int  `json:"startTimeoutSeconds"`
+		StopGraceSeconds     int  `json:"stopGraceSeconds"`
+		CrashLimit           int  `json:"crashLimit"`
+		CrashWindowSeconds   int  `json:"crashWindowSeconds"`
+		CrashCooldownSeconds int  `json:"crashCooldownSeconds"`
+		AllowSingleOverLimit bool `json:"allowSingleOverLimit"`
+	} `json:"limits"`
+	Groups map[string]struct {
+		MemoryMB int `json:"memoryMB"`
+	} `json:"groups"`
+	Projects []*Service `json:"projects"`
+}
+
+type Service struct {
+	Name       string            `json:"name"`
+	Enabled    bool              `json:"enabled"`
+	Group      string            `json:"group"`
+	Port       int               `json:"port"`
+	Route      string            `json:"route"`
+	Wake       []string          `json:"wake"`   // 为空表示路由下任何路径都可唤醒
+	Ignore     []string          `json:"ignore"` // 长轮询等:不唤醒、不算活动
+	RequireEnv map[string]int    `json:"requireEnv"`
+	Args       []string          `json:"args"`
+	Env        map[string]string `json:"env"`
+	Dirs       []string          `json:"dirs"`
+	Symlinks   map[string]string `json:"symlinks"`
+	Templates  map[string]string `json:"templates"`
+	// files:项目目录里的名字 -> 共享目录 files/ 下的子目录(由 File Browser 统一管理)
+	Files        map[string]string `json:"files"`
+	IgnoreRegex  []string          `json:"ignoreRegex"`  // 同 ignore,按正则匹配
+	WakeWithAuth bool              `json:"wakeWithAuth"` // 带认证信息的请求也可唤醒
+	PostStart    [][]string        `json:"postStart"`    // 项目就绪后执行的命令(如创建账号)
+
+	group   *Group
+	ignoreRe []*regexp.Regexp
+	proxy   *httputil.ReverseProxy
+	cmd     *exec.Cmd // 以下字段由 mu 保护
+	done    chan struct{}
+	ready   bool
+	crashes []time.Time
+	blocked time.Time
+}
+
+type Group struct {
+	name     string
+	memoryMB int
+	members  []*Service
+	active   int
+	last     time.Time
+	stopping bool
+	pending  *attempt
+}
+
+type attempt struct {
+	done chan struct{}
+	err  error
+}
+
+var (
+	cfg        Config
+	root, data string
+	mu         sync.Mutex // 保护状态
+	opMu       sync.Mutex // 启停操作串行执行
+	groups     []*Group
+)
+
+func env(k, def string) string {
+	if v := os.Getenv(k); v != "" {
+		return v
+	}
+	return def
+}
+
+func must(err error) {
+	if err != nil {
+		log.Fatal(err)
+	}
+}
+
+// 由模板生成的配置(可能含密码)放这里,每次启动重新生成,不写进持久化目录。
+func runDir() string { return env("RUN_DIR", filepath.Join(os.TempDir(), "launcher")) }
+
+func shared() string {
+	d := cfg.SharedDir
+	if d == "" {
+		d = "files"
+	}
+	return filepath.Join(data, d)
+}
+
+// -check:只检查配置和程序文件,不启动任何项目。
+func check() []string {
+	var errs []string
+	ports, routes := map[int]string{}, map[string]string{}
+	for _, p := range cfg.Projects {
+		if p.Name == "" || strings.ContainsAny(p.Name, "/ .") {
+			errs = append(errs, fmt.Sprintf("项目名不合法: %q", p.Name))
+			continue
+		}
+		if !p.Enabled {
+			continue
+		}
+		g := p.Group
+		if g == "" {
+			g = p.Name
+		}
+		if cfg.Groups[g].MemoryMB <= 0 {
+			errs = append(errs, fmt.Sprintf("%s:请在 groups 里登记 %q 的 memoryMB", p.Name, g))
+		}
+		if p.Port < 1024 || p.Port > 65535 {
+			errs = append(errs, fmt.Sprintf("%s:端口 %d 不合法", p.Name, p.Port))
+		}
+		if o, dup := ports[p.Port]; dup {
+			errs = append(errs, fmt.Sprintf("%s 与 %s 端口重复: %d", p.Name, o, p.Port))
+		}
+		ports[p.Port] = p.Name
+		if !strings.HasPrefix(p.Route, "/") {
+			errs = append(errs, fmt.Sprintf("%s:route 必须以 / 开头", p.Name))
+		}
+		if o, dup := routes[p.Route]; dup {
+			errs = append(errs, fmt.Sprintf("%s 与 %s 路径重复: %s", p.Name, o, p.Route))
+		}
+		routes[p.Route] = p.Name
+		if st, err := os.Stat(filepath.Join(root, "apps", p.Name, p.Name)); err != nil || st.Mode()&0o111 == 0 {
+			errs = append(errs, fmt.Sprintf("%s:找不到可执行文件 apps/%[1]s/%[1]s", p.Name))
+		}
+		for _, expr := range p.IgnoreRegex {
+			if _, err := regexp.Compile(expr); err != nil {
+				errs = append(errs, fmt.Sprintf("%s:正则错误 %q", p.Name, expr))
+			}
+		}
+		for src := range p.Templates {
+			if _, err := template.New(src).Funcs(template.FuncMap{"env": os.Getenv, "q": func(string) string { return "" }}).ParseFiles(filepath.Join(root, "config", src)); err != nil {
+				errs = append(errs, fmt.Sprintf("%s:模板 %s 有错误: %v", p.Name, src, err))
+			}
+		}
+	}
+	return errs
+}
+
+func expand(v string) string {
+	return os.Expand(v, func(k string) string {
+		switch k {
+		case "DATA":
+			return data
+		case "RUN":
+			return runDir()
+		}
+		return os.Getenv(k)
+	})
+}
+
+func (s *Service) environ() []string {
+	e := os.Environ()
+	for k, v := range s.Env {
+		e = append(e, k+"="+expand(v))
+	}
+	return e
+}
+
+func seconds(n int) time.Duration { return time.Duration(n) * time.Second }
+
+// 小型虚拟机上取整机用量;在大宿主机的容器里改为累加本容器进程的 RSS。
+func usedMB() int {
+	var total, avail int
+	b, _ := os.ReadFile("/proc/meminfo")
+	for _, line := range strings.Split(string(b), "\n") {
+		f := strings.Fields(line)
+		if len(f) < 2 {
+			continue
+		}
+		v, _ := strconv.Atoi(f[1])
+		switch f[0] {
+		case "MemTotal:":
+			total = v
+		case "MemAvailable:":
+			avail = v
+		}
+	}
+	if total > 0 && total <= 1024*1024 {
+		return (total - avail) / 1024
+	}
+	pages := 0
+	files, _ := filepath.Glob("/proc/[0-9]*/statm")
+	for _, p := range files {
+		s, err := os.ReadFile(p)
+		if f := strings.Fields(string(s)); err == nil && len(f) > 1 {
+			n, _ := strconv.Atoi(f[1])
+			pages += n
+		}
+	}
+	return pages * os.Getpagesize() / 1024 / 1024
+}
+
+// 调用时需持有 mu。
+func (g *Group) alive() bool {
+	for _, s := range g.members {
+		if s.cmd != nil {
+			return true
+		}
+	}
+	return false
+}
+
+// 找出最久没访问且不忙的组,并标记为正在停止。
+func pickVictim(except *Group) *Group {
+	mu.Lock()
+	defer mu.Unlock()
+	var v *Group
+	for _, g := range groups {
+		if g != except && g.alive() && g.active == 0 && (v == nil || g.last.Before(v.last)) {
+			v = g
+		}
+	}
+	if v != nil {
+		v.stopping = true
+	}
+	return v
+}
+
+// 调用时需持有 opMu,且 g.stopping 已为 true。
+func stopGroup(g *Group, why string) {
+	mu.Lock()
+	var cmds []*exec.Cmd
+	var dones []chan struct{}
+	for _, s := range g.members {
+		if s.cmd != nil {
+			cmds, dones = append(cmds, s.cmd), append(dones, s.done)
+		}
+	}
+	mu.Unlock()
+	log.Printf("停止 %s(%s)", g.name, why)
+	for _, c := range cmds {
+		syscall.Kill(-c.Process.Pid, syscall.SIGTERM)
+	}
+	deadline := time.After(seconds(cfg.Limits.StopGraceSeconds))
+	for i, d := range dones {
+		select {
+		case <-d:
+		case <-deadline:
+			for _, c := range cmds[i:] {
+				syscall.Kill(-c.Process.Pid, syscall.SIGKILL)
+			}
+			<-d
+		}
+	}
+	mu.Lock()
+	g.stopping = false
+	mu.Unlock()
+}
+
+func makeRoom(g *Group, canEvict bool) error {
+	for {
+		used := usedMB()
+		if used+g.memoryMB <= cfg.Limits.TotalMB {
+			return nil
+		}
+		mu.Lock()
+		others, busy := 0, 0
+		for _, o := range groups {
+			if o != g && o.alive() {
+				others++
+				if o.active > 0 {
+					busy++
+				}
+			}
+		}
+		mu.Unlock()
+		info := fmt.Sprintf("已用 %d MB + 需要 %d MB > 上限 %d MB", used, g.memoryMB, cfg.Limits.TotalMB)
+		switch {
+		case others == 0 && cfg.Limits.AllowSingleOverLimit:
+			log.Printf("警告:%s,没有别的项目可停,仍然启动 %s", info, g.name)
+			return nil
+		case others == 0:
+			return fmt.Errorf("内存不足:%s", info)
+		case busy == others:
+			return fmt.Errorf("其他项目正在使用中,请稍后再试")
+		case !canEvict:
+			return fmt.Errorf("内存不足,请刷新页面后再操作")
+		}
+		if v := pickVictim(g); v != nil {
+			stopGroup(v, "给 "+g.name+" 腾内存")
+		}
+	}
+}
+
+func prepare(s *Service) error {
+	for k, n := range s.RequireEnv {
+		if len(os.Getenv(k)) < n {
+			return fmt.Errorf("请设置环境变量 %s(至少 %d 位)", k, n)
+		}
+	}
+	dir := filepath.Join(data, s.Name)
+	for _, d := range append([]string{"."}, s.Dirs...) {
+		if err := os.MkdirAll(filepath.Join(dir, d), 0o755); err != nil {
+			return err
+		}
+	}
+	for name, sub := range s.Files {
+		if err := os.MkdirAll(filepath.Join(shared(), sub), 0o755); err != nil {
+			return err
+		}
+		link := filepath.Join(dir, name)
+		if _, err := os.Lstat(link); os.IsNotExist(err) {
+			rel, _ := filepath.Rel(dir, filepath.Join(shared(), sub))
+			if err := os.Symlink(rel, link); err != nil {
+				return err
+			}
+		}
+	}
+	for name, target := range s.Symlinks {
+		link := filepath.Join(dir, name)
+		if _, err := os.Lstat(link); os.IsNotExist(err) {
+			if err := os.Symlink(target, link); err != nil {
+				return err
+			}
+		}
+	}
+	funcs := template.FuncMap{"env": os.Getenv,
+		"q": func(v string) string { b, _ := json.Marshal(v); return string(b) }}
+	for src, dst := range s.Templates {
+		t, err := template.New(src).Funcs(funcs).ParseFiles(filepath.Join(root, "config", src))
+		if err != nil {
+			return err
+		}
+		var out bytes.Buffer
+		if err := t.Execute(&out, map[string]string{"Data": data, "Shared": shared()}); err != nil {
+			return err
+		}
+		out2 := filepath.Join(runDir(), s.Name, dst)
+		if err := os.MkdirAll(filepath.Dir(out2), 0o700); err != nil {
+			return err
+		}
+		if err := os.WriteFile(out2, out.Bytes(), 0o600); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func spawn(s *Service) (bool, error) {
+	mu.Lock()
+	running, blocked := s.cmd != nil, time.Now().Before(s.blocked)
+	mu.Unlock()
+	if running || blocked {
+		return false, nil
+	}
+	if err := prepare(s); err != nil {
+		return false, err
+	}
+	var args []string
+	for _, a := range s.Args {
+		args = append(args, expand(a))
+	}
+	c := exec.Command(filepath.Join(root, "apps", s.Name, s.Name), args...)
+	c.Dir = filepath.Join(data, s.Name)
+	c.Env = s.environ()
+	c.Stdout, c.Stderr = os.Stdout, os.Stderr
+	c.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	log.Printf("启动 %s", s.Name)
+	if err := c.Start(); err != nil {
+		return false, err
+	}
+	// 内存耗尽时让系统优先结束子项目,保住启动器。
+	os.WriteFile(fmt.Sprintf("/proc/%d/oom_score_adj", c.Process.Pid), []byte("500"), 0o644)
+	done := make(chan struct{})
+	mu.Lock()
+	s.cmd, s.done, s.ready = c, done, false
+	mu.Unlock()
+	go func() {
+		err := c.Wait()
+		mu.Lock()
+		defer mu.Unlock()
+		s.cmd, s.ready = nil, false
+		if !s.group.stopping {
+			now := time.Now()
+			recent := []time.Time{now}
+			for _, t := range s.crashes {
+				if now.Sub(t) < seconds(cfg.Limits.CrashWindowSeconds) {
+					recent = append(recent, t)
+				}
+			}
+			s.crashes = recent
+			log.Printf("%s 异常退出: %v", s.Name, err)
+			if len(recent) >= cfg.Limits.CrashLimit {
+				s.blocked = now.Add(seconds(cfg.Limits.CrashCooldownSeconds))
+				s.crashes = nil
+				log.Printf("%s 连续崩溃,暂停重试", s.Name)
+			}
+		}
+		close(done)
+	}()
+	return true, nil
+}
+
+func postStart(s *Service) {
+	for _, argv := range s.PostStart {
+		var args []string
+		for _, a := range argv {
+			args = append(args, expand(a))
+		}
+		c := exec.Command(filepath.Join(root, "apps", s.Name, s.Name), args...)
+		c.Dir, c.Env = filepath.Join(data, s.Name), s.environ()
+		if out, err := c.CombinedOutput(); err != nil {
+			log.Printf("%s 初始化命令失败: %v %s", s.Name, err, strings.TrimSpace(string(out)))
+		}
+	}
+}
+
+func waitReady(s *Service) error {
+	mu.Lock()
+	c, done, ready := s.cmd, s.done, s.ready
+	mu.Unlock()
+	if c == nil || ready {
+		return nil
+	}
+	end := time.Now().Add(seconds(cfg.Limits.StartTimeoutSeconds))
+	for time.Now().Before(end) {
+		select {
+		case <-done:
+			return fmt.Errorf("%s 启动失败,请看日志", s.Name)
+		default:
+		}
+		if conn, err := net.DialTimeout("tcp", "127.0.0.1:"+strconv.Itoa(s.Port), time.Second); err == nil {
+			conn.Close()
+			mu.Lock()
+			s.ready = s.cmd == c
+			mu.Unlock()
+			return nil
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	syscall.Kill(-c.Process.Pid, syscall.SIGKILL)
+	return fmt.Errorf("%s 启动超时", s.Name)
+}
+
+func startGroup(g *Group, canEvict bool) error {
+	opMu.Lock()
+	defer opMu.Unlock()
+	mu.Lock()
+	alive := g.alive()
+	g.last = time.Now()
+	mu.Unlock()
+	if !alive {
+		if err := makeRoom(g, canEvict); err != nil {
+			return err
+		}
+	}
+	// 某个成员失败不影响组里其他成员。
+	var first error
+	for _, s := range g.members {
+		started, err := spawn(s)
+		if err == nil {
+			err = waitReady(s)
+		}
+		if err == nil && started {
+			postStart(s)
+		}
+		if err != nil {
+			log.Print(err)
+			if first == nil {
+				first = err
+			}
+		}
+	}
+	mu.Lock()
+	g.last = time.Now()
+	mu.Unlock()
+	return first
+}
+
+func ensure(g *Group, canEvict bool) *attempt {
+	mu.Lock()
+	defer mu.Unlock()
+	if g.pending != nil {
+		return g.pending
+	}
+	a := &attempt{done: make(chan struct{})}
+	g.pending = a
+	go func() {
+		a.err = startGroup(g, canEvict)
+		mu.Lock()
+		g.pending = nil
+		mu.Unlock()
+		close(a.done)
+	}()
+	return a
+}
+
+func under(path, prefix string) bool {
+	if prefix == "/" {
+		return path == "/"
+	}
+	base := strings.TrimSuffix(prefix, "/")
+	return path == base || strings.HasPrefix(path, base+"/")
+}
+
+func match(list []string, path string) bool {
+	for _, p := range list {
+		if under(path, p) {
+			return true
+		}
+	}
+	return false
+}
+
+func page(w http.ResponseWriter, msg string, refresh int) {
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Retry-After", strconv.Itoa(refresh))
+	w.WriteHeader(http.StatusServiceUnavailable)
+	fmt.Fprintf(w, `<meta http-equiv="refresh" content="%d"><meta name="viewport" content="width=device-width"><p>%s</p>`, refresh, html.EscapeString(msg))
+}
+
+func serve(services []*Service) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		path := r.URL.Path
+		// 图标、爬虫之类的请求从不唤醒项目。
+		quiet := path == "/favicon.ico" || path == "/robots.txt" || strings.HasPrefix(path, "/.well-known/") || strings.HasPrefix(path, "/apple-touch-icon")
+		var s *Service
+		for _, x := range services { // 已按路径长度排序,"/" 兜底
+			if x.Route == "/" || under(path, x.Route) {
+				s = x
+				break
+			}
+		}
+		if s == nil {
+			http.NotFound(w, r)
+			return
+		}
+		g := s.group
+		quiet = quiet || match(s.Ignore, path)
+		for _, re := range s.ignoreRe {
+			if r.Method == http.MethodGet && re.MatchString(path) {
+				quiet = true
+			}
+		}
+		mode := r.Header.Get("Sec-Fetch-Mode")
+		navigate := mode == "navigate" || (mode == "" && r.Method == "GET" && strings.Contains(r.Header.Get("Accept"), "text/html"))
+		canEvict := navigate || mode == "" // 打开页面或客户端请求;网页后台请求不行
+		for tries := 0; ; tries++ {
+			mu.Lock()
+			if s.ready && !g.stopping {
+				if !quiet {
+					g.active++
+					g.last = time.Now()
+				}
+				mu.Unlock()
+				if !quiet {
+					defer func() {
+						mu.Lock()
+						g.active--
+						g.last = time.Now()
+						mu.Unlock()
+					}()
+				}
+				s.proxy.ServeHTTP(w, r)
+				return
+			}
+			blocked := time.Now().Before(s.blocked)
+			mu.Unlock()
+			if blocked {
+				page(w, s.Name+" 连续崩溃,几分钟后再试", 60)
+				return
+			}
+			authed := s.WakeWithAuth && (r.Header.Get("Authorization") != "" || r.URL.Query().Get("auth") != "")
+			if quiet || (len(s.Wake) > 0 && !match(s.Wake, path) && !authed) {
+				http.Error(w, "not running", http.StatusServiceUnavailable)
+				return
+			}
+			if tries > 1 {
+				page(w, s.Name+" 暂时无法启动", 10)
+				return
+			}
+			a := ensure(g, canEvict)
+			wait := seconds(cfg.Limits.StartTimeoutSeconds)
+			if navigate {
+				wait = time.Second
+			}
+			select {
+			case <-a.done:
+				mu.Lock()
+				ok := s.ready
+				mu.Unlock()
+				if a.err != nil && !ok {
+					page(w, a.err.Error(), 10)
+					return
+				}
+			case <-time.After(wait):
+				page(w, s.Name+" 启动中…", 2)
+				return
+			case <-r.Context().Done():
+				return
+			}
+		}
+	}
+}
+
+// 闲置停止,以及运行中的内存监控。
+func monitor() {
+	for range time.Tick(10 * time.Second) {
+		opMu.Lock()
+		for _, g := range groups {
+			mu.Lock()
+			idle := g.alive() && g.active == 0 && time.Since(g.last) >= seconds(cfg.Limits.IdleSeconds)
+			g.stopping = g.stopping || idle
+			mu.Unlock()
+			if idle {
+				stopGroup(g, "闲置")
+			}
+		}
+		if used := usedMB(); used > cfg.Limits.TotalMB {
+			mu.Lock()
+			n := 0
+			for _, g := range groups {
+				if g.alive() {
+					n++
+				}
+			}
+			mu.Unlock()
+			var v *Group
+			if n > 1 {
+				v = pickVictim(nil)
+			}
+			if v != nil {
+				stopGroup(v, fmt.Sprintf("内存 %d MB 超限", used))
+			} else if n > 0 {
+				log.Printf("内存 %d MB 超过 %d MB,当前没有可停的组", used, cfg.Limits.TotalMB)
+			}
+		}
+		opMu.Unlock()
+	}
+}
+
+func main() {
+	root = env("APP_ROOT", "/app")
+	data = env("DATA_DIR", filepath.Join(root, "data"))
+	raw, err := os.ReadFile(filepath.Join(root, "config", "projects.json"))
+	must(err)
+	must(json.Unmarshal(raw, &cfg))
+	if len(os.Args) > 1 && os.Args[1] == "-check" {
+		if errs := check(); len(errs) > 0 {
+			for _, e := range errs {
+				fmt.Fprintln(os.Stderr, "配置错误:", e)
+			}
+			os.Exit(1)
+		}
+		fmt.Println("配置检查通过")
+		return
+	}
+	for k, v := range cfg.Defaults {
+		if os.Getenv(k) == "" {
+			os.Setenv(k, v)
+		}
+	}
+
+	byName := map[string]*Group{}
+	var services []*Service
+	for _, s := range cfg.Projects {
+		if !s.Enabled {
+			continue
+		}
+		name := s.Group
+		if name == "" {
+			name = s.Name
+		}
+		g := byName[name]
+		if g == nil {
+			g = &Group{name: name, memoryMB: cfg.Groups[name].MemoryMB}
+			if g.memoryMB == 0 {
+				log.Fatalf("请在 groups 里给 %s 登记 memoryMB", name)
+			}
+			byName[name] = g
+			groups = append(groups, g)
+		}
+		for _, expr := range s.IgnoreRegex {
+			s.ignoreRe = append(s.ignoreRe, regexp.MustCompile(expr))
+		}
+		s.group = g
+		g.members = append(g.members, s)
+		s.proxy = httputil.NewSingleHostReverseProxy(&url.URL{Scheme: "http", Host: "127.0.0.1:" + strconv.Itoa(s.Port)})
+		s.proxy.FlushInterval = -1
+		services = append(services, s)
+		must(os.MkdirAll(shared(), 0o755))
+		must(os.MkdirAll(filepath.Join(data, s.Name), 0o755))
+		for _, d := range s.Dirs {
+			must(os.MkdirAll(filepath.Join(data, s.Name, d), 0o755))
+		}
+	}
+	sort.SliceStable(services, func(i, j int) bool { return len(services[i].Route) > len(services[j].Route) })
+
+	sig := make(chan os.Signal, 1)
+	signal.Notify(sig, syscall.SIGTERM, syscall.SIGINT)
+	go func() {
+		<-sig
+		opMu.Lock()
+		for _, g := range groups {
+			mu.Lock()
+			g.stopping = true
+			mu.Unlock()
+			stopGroup(g, "退出")
+		}
+		os.Exit(0)
+	}()
+	go monitor()
+
+	public := env("PORT", env("LISTEN_PORT", cfg.ListenDefault))
+	log.Printf("启动器就绪,监听 0.0.0.0:%s,项目按需启动", public)
+	must(http.ListenAndServe("0.0.0.0:"+public, serve(services)))
+}
