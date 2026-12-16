@@ -144,6 +144,9 @@
       ],
       "originOnlyEnv": [
         "NTFY_BASE_URL"
+      ],
+      "routes": [
+        "@POST,PUT,PATCH,DELETE,OPTIONS:=/"
       ]
     },
     {

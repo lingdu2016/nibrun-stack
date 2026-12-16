@@ -165,7 +165,8 @@ func check() []string {
 		}
 		ports[p.Port] = p.Name
 		for _, r := range append([]string{p.Route}, p.Routes...) {
-			if !strings.HasPrefix(strings.TrimLeft(r, "=~"), "/") {
+			_, pat := splitRoute(r)
+			if !strings.HasPrefix(strings.TrimLeft(pat, "=~"), "/") {
 				errs = append(errs, fmt.Sprintf("%s:路径 %q 必须以 /、=/ 或 ~/ 开头", p.Name, r))
 			}
 			if o, dup := routes[r]; dup {
@@ -571,8 +572,31 @@ func routeMatch(route, path string) bool {
 }
 
 type entry struct {
-	route string
-	svc   *Service
+	route   string   // 路径写法,不含方法部分
+	methods []string // 为空表示不限方法
+	svc     *Service
+}
+
+// 路径可写成 "@POST,PUT:=/":只有这些方法的请求才匹配。
+func splitRoute(raw string) ([]string, string) {
+	if strings.HasPrefix(raw, "@") {
+		if i := strings.Index(raw, ":"); i > 0 {
+			return strings.Split(raw[1:i], ","), raw[i+1:]
+		}
+	}
+	return nil, raw
+}
+
+func (e entry) methodOK(m string) bool {
+	if len(e.methods) == 0 {
+		return true
+	}
+	for _, x := range e.methods {
+		if strings.EqualFold(x, m) {
+			return true
+		}
+	}
+	return false
 }
 
 // 精确匹配最优先,其次路径越长越优先,"/" 兜底。
@@ -581,11 +605,16 @@ func buildEntries(services []*Service) []entry {
 	for _, s := range services {
 		for _, r := range append([]string{s.Route}, s.Routes...) {
 			if r != "" {
-				es = append(es, entry{r, s})
+				m, pat := splitRoute(r)
+				es = append(es, entry{pat, m, s})
 			}
 		}
 	}
 	sort.SliceStable(es, func(i, j int) bool {
+		// 限定了方法的条目最优先,其次精确匹配,其次路径越长越优先
+		if ci, cj := len(es[i].methods) > 0, len(es[j].methods) > 0; ci != cj {
+			return ci
+		}
 		ei, ej := strings.HasPrefix(es[i].route, "="), strings.HasPrefix(es[j].route, "=")
 		if ei != ej {
 			return ei
@@ -677,7 +706,7 @@ func serve(entries []entry) http.HandlerFunc {
 		}
 		if s == nil {
 			for _, e := range entries {
-				if routeMatch(e.route, path) {
+				if e.methodOK(r.Method) && routeMatch(e.route, path) {
 					s = e.svc
 					if s.StripPrefix && e.route == s.Route && e.route != "/" && !strings.HasPrefix(e.route, "=") && !strings.HasPrefix(e.route, "~") {
 						base := strings.TrimSuffix(e.route, "/")
