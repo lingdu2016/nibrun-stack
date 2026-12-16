@@ -51,6 +51,16 @@ type Service struct {
 	Group      string            `json:"group"`
 	Port       int               `json:"port"`
 	Route      string            `json:"route"`
+	Routes     []string          `json:"routes"`  // 额外路径;以 "=" 开头表示精确匹配(如 "=/")
+	Bin        string            `json:"bin"`     // apps/<名称>/ 下的可执行文件,默认与项目同名
+	Workdir    string            `json:"workdir"` // "app" 表示在程序目录运行,默认在 data/<名称>
+	// 转发前去掉 route 前缀(项目本身不支持子路径,但网页资源用相对路径时可用)
+	StripPrefix bool `json:"stripPrefix"`
+	// 项目把部分接口写死在根路径(如 /api)时:来源页面在 prefix 下的请求,按 paths 转给本项目
+	ViaReferer *struct {
+		Prefix string   `json:"prefix"`
+		Paths  []string `json:"paths"`
+	} `json:"viaReferer"`
 	Wake       []string          `json:"wake"`   // 为空表示路由下任何路径都可唤醒
 	Ignore     []string          `json:"ignore"` // 长轮询等:不唤醒、不算活动
 	RequireEnv map[string]int    `json:"requireEnv"`
@@ -148,15 +158,17 @@ func check() []string {
 			errs = append(errs, fmt.Sprintf("%s 与 %s 端口重复: %d", p.Name, o, p.Port))
 		}
 		ports[p.Port] = p.Name
-		if !strings.HasPrefix(p.Route, "/") {
-			errs = append(errs, fmt.Sprintf("%s:route 必须以 / 开头", p.Name))
+		for _, r := range append([]string{p.Route}, p.Routes...) {
+			if !strings.HasPrefix(strings.TrimPrefix(r, "="), "/") {
+				errs = append(errs, fmt.Sprintf("%s:路径 %q 必须以 / 或 =/ 开头", p.Name, r))
+			}
+			if o, dup := routes[r]; dup {
+				errs = append(errs, fmt.Sprintf("%s 与 %s 路径重复: %s", p.Name, o, r))
+			}
+			routes[r] = p.Name
 		}
-		if o, dup := routes[p.Route]; dup {
-			errs = append(errs, fmt.Sprintf("%s 与 %s 路径重复: %s", p.Name, o, p.Route))
-		}
-		routes[p.Route] = p.Name
-		if st, err := os.Stat(filepath.Join(root, "apps", p.Name, p.Name)); err != nil || st.Mode()&0o111 == 0 {
-			errs = append(errs, fmt.Sprintf("%s:找不到可执行文件 apps/%[1]s/%[1]s", p.Name))
+		if st, err := os.Stat(p.binPath()); err != nil || st.Mode()&0o111 == 0 {
+			errs = append(errs, fmt.Sprintf("%s:找不到可执行文件 %s", p.Name, p.binPath()))
 		}
 		for _, expr := range p.IgnoreRegex {
 			if _, err := regexp.Compile(expr); err != nil {
@@ -386,8 +398,8 @@ func spawn(s *Service) (bool, error) {
 	for _, a := range s.Args {
 		args = append(args, expand(a))
 	}
-	c := exec.Command(filepath.Join(root, "apps", s.Name, s.Name), args...)
-	c.Dir = filepath.Join(data, s.Name)
+	c := exec.Command(s.binPath(), args...)
+	c.Dir = s.workDir()
 	c.Env = s.environ()
 	c.Stdout, c.Stderr = os.Stdout, os.Stderr
 	c.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
@@ -433,8 +445,8 @@ func postStart(s *Service) {
 		for _, a := range argv {
 			args = append(args, expand(a))
 		}
-		c := exec.Command(filepath.Join(root, "apps", s.Name, s.Name), args...)
-		c.Dir, c.Env = filepath.Join(data, s.Name), s.environ()
+		c := exec.Command(s.binPath(), args...)
+		c.Dir, c.Env = s.workDir(), s.environ()
 		if out, err := c.CombinedOutput(); err != nil {
 			log.Printf("%s 初始化命令失败: %v %s", s.Name, err, strings.TrimSpace(string(out)))
 		}
@@ -529,6 +541,60 @@ func under(path, prefix string) bool {
 	return path == base || strings.HasPrefix(path, base+"/")
 }
 
+func routeMatch(route, path string) bool {
+	if strings.HasPrefix(route, "=") {
+		return path == route[1:]
+	}
+	if route == "/" {
+		return true
+	}
+	base := strings.TrimSuffix(route, "/")
+	return path == base || strings.HasPrefix(path, base+"/")
+}
+
+type entry struct {
+	route string
+	svc   *Service
+}
+
+// 精确匹配最优先,其次路径越长越优先,"/" 兜底。
+func buildEntries(services []*Service) []entry {
+	var es []entry
+	for _, s := range services {
+		for _, r := range append([]string{s.Route}, s.Routes...) {
+			if r != "" {
+				es = append(es, entry{r, s})
+			}
+		}
+	}
+	sort.SliceStable(es, func(i, j int) bool {
+		ei, ej := strings.HasPrefix(es[i].route, "="), strings.HasPrefix(es[j].route, "=")
+		if ei != ej {
+			return ei
+		}
+		return len(es[i].route) > len(es[j].route)
+	})
+	return es
+}
+
+func (s *Service) workDir() string {
+	if s.Workdir == "app" {
+		return filepath.Join(root, "apps", s.Name)
+	}
+	return filepath.Join(data, s.Name)
+}
+
+func (s *Service) binPath() string {
+	b := s.Bin
+	if b == "" {
+		b = s.Name
+	}
+	if filepath.IsAbs(b) {
+		return b
+	}
+	return filepath.Join(root, "apps", s.Name, b)
+}
+
 func match(list []string, path string) bool {
 	for _, p := range list {
 		if under(path, p) {
@@ -536,6 +602,18 @@ func match(list []string, path string) bool {
 		}
 	}
 	return false
+}
+
+func refererPath(r *http.Request) string {
+	ref := r.Header.Get("Referer")
+	if ref == "" {
+		return ""
+	}
+	u, err := url.Parse(ref)
+	if err != nil {
+		return ""
+	}
+	return u.Path
 }
 
 func page(w http.ResponseWriter, msg string, refresh int) {
@@ -546,16 +624,35 @@ func page(w http.ResponseWriter, msg string, refresh int) {
 	fmt.Fprintf(w, `<meta http-equiv="refresh" content="%d"><meta name="viewport" content="width=device-width"><p>%s</p>`, refresh, html.EscapeString(msg))
 }
 
-func serve(services []*Service) http.HandlerFunc {
+func serve(entries []entry) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		path := r.URL.Path
 		// 图标、爬虫之类的请求从不唤醒项目。
 		quiet := path == "/favicon.ico" || path == "/robots.txt" || strings.HasPrefix(path, "/.well-known/") || strings.HasPrefix(path, "/apple-touch-icon")
 		var s *Service
-		for _, x := range services { // 已按路径长度排序,"/" 兜底
-			if x.Route == "/" || under(path, x.Route) {
-				s = x
-				break
+		if ref := refererPath(r); ref != "" {
+			for _, e := range entries {
+				if v := e.svc.ViaReferer; v != nil && strings.HasPrefix(ref, v.Prefix) && match(v.Paths, path) {
+					s = e.svc
+					break
+				}
+			}
+		}
+		if s == nil {
+			for _, e := range entries {
+				if routeMatch(e.route, path) {
+					s = e.svc
+					if s.StripPrefix && e.route == s.Route && e.route != "/" && !strings.HasPrefix(e.route, "=") {
+						base := strings.TrimSuffix(e.route, "/")
+						if path == base {
+							http.Redirect(w, r, base+"/", http.StatusTemporaryRedirect)
+							return
+						}
+						r.URL.Path = strings.TrimPrefix(path, base)
+						r.URL.RawPath = ""
+					}
+					break
+				}
 			}
 		}
 		if s == nil {
@@ -721,7 +818,6 @@ func main() {
 			must(os.MkdirAll(filepath.Join(data, s.Name, d), 0o755))
 		}
 	}
-	sort.SliceStable(services, func(i, j int) bool { return len(services[i].Route) > len(services[j].Route) })
 
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, syscall.SIGTERM, syscall.SIGINT)
@@ -740,5 +836,5 @@ func main() {
 
 	public := env("PORT", env("LISTEN_PORT", cfg.ListenDefault))
 	log.Printf("启动器就绪,监听 0.0.0.0:%s,项目按需启动", public)
-	must(http.ListenAndServe("0.0.0.0:"+public, serve(services)))
+	must(http.ListenAndServe("0.0.0.0:"+public, serve(buildEntries(services))))
 }
