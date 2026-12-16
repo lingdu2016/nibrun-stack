@@ -60,6 +60,8 @@ type Service struct {
 	Workdir    string            `json:"workdir"` // "app" 表示在程序目录运行,默认在 data/<名称>
 	// 转发前去掉 route 前缀(项目本身不支持子路径,但网页资源用相对路径时可用)
 	StripPrefix bool `json:"stripPrefix"`
+	// 这些环境变量如果写成了带路径的网址(如 https://域名/app),自动只保留 https://域名
+	OriginOnlyEnv []string `json:"originOnlyEnv"`
 	// 项目把部分接口写死在根路径(如 /api)时:来源页面在 prefix 下的请求,按 paths 转给本项目
 	ViaReferer *struct {
 		Prefix string   `json:"prefix"`
@@ -163,8 +165,8 @@ func check() []string {
 		}
 		ports[p.Port] = p.Name
 		for _, r := range append([]string{p.Route}, p.Routes...) {
-			if !strings.HasPrefix(strings.TrimPrefix(r, "="), "/") {
-				errs = append(errs, fmt.Sprintf("%s:路径 %q 必须以 / 或 =/ 开头", p.Name, r))
+			if !strings.HasPrefix(strings.TrimLeft(r, "=~"), "/") {
+				errs = append(errs, fmt.Sprintf("%s:路径 %q 必须以 /、=/ 或 ~/ 开头", p.Name, r))
 			}
 			if o, dup := routes[r]; dup {
 				errs = append(errs, fmt.Sprintf("%s 与 %s 路径重复: %s", p.Name, o, r))
@@ -204,6 +206,15 @@ func (s *Service) environ() []string {
 	e := os.Environ()
 	for k, v := range s.Env {
 		e = append(e, k+"="+expand(v))
+	}
+	for _, k := range s.OriginOnlyEnv {
+		v := os.Getenv(k)
+		if sv, ok := s.Env[k]; ok {
+			v = expand(sv)
+		}
+		if u, err := url.Parse(strings.TrimSpace(v)); err == nil && u.Scheme != "" && u.Host != "" {
+			e = append(e, k+"="+u.Scheme+"://"+u.Host)
+		}
 	}
 	return e
 }
@@ -549,6 +560,9 @@ func routeMatch(route, path string) bool {
 	if strings.HasPrefix(route, "=") {
 		return path == route[1:]
 	}
+	if strings.HasPrefix(route, "~") {
+		return strings.HasPrefix(path, route[1:])
+	}
 	if route == "/" {
 		return true
 	}
@@ -665,7 +679,7 @@ func serve(entries []entry) http.HandlerFunc {
 			for _, e := range entries {
 				if routeMatch(e.route, path) {
 					s = e.svc
-					if s.StripPrefix && e.route == s.Route && e.route != "/" && !strings.HasPrefix(e.route, "=") {
+					if s.StripPrefix && e.route == s.Route && e.route != "/" && !strings.HasPrefix(e.route, "=") && !strings.HasPrefix(e.route, "~") {
 						base := strings.TrimSuffix(e.route, "/")
 						if path == base {
 							http.Redirect(w, r, base+"/", http.StatusTemporaryRedirect)

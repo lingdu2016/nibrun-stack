@@ -141,6 +141,9 @@
           "change-pass",
           "${ADMIN_USERNAME}"
         ]
+      ],
+      "originOnlyEnv": [
+        "NTFY_BASE_URL"
       ]
     },
     {
@@ -155,12 +158,12 @@
         "/s/",
         "/c/",
         "/api",
-        "/slash.api.v1",
         "/auth",
         "/shortcuts",
         "/collections",
         "/shortcut/",
-        "/setting/"
+        "/setting/",
+        "~/slash.api.v1."
       ],
       "args": [
         "--mode",
