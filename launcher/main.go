@@ -28,6 +28,10 @@ import (
 type Config struct {
 	ListenDefault string            `json:"listenDefault"`
 	SharedDir     string            `json:"sharedDir"`
+	// 这些路径由启动器直接回复一段"自我注销"的 Service Worker 脚本。
+	// ntfy 的网页端总会在 /sw.js 注册一个管辖整个站点的 Service Worker,
+	// 会让根路径上别的项目(如 Slash)的页面被替换成 ntfy。
+	KillServiceWorkers []string `json:"killServiceWorkers"`
 	Defaults      map[string]string `json:"defaults"`
 	Limits        struct {
 		TotalMB              int  `json:"totalMB"`
@@ -624,9 +628,28 @@ func page(w http.ResponseWriter, msg string, refresh int) {
 	fmt.Fprintf(w, `<meta http-equiv="refresh" content="%d"><meta name="viewport" content="width=device-width"><p>%s</p>`, refresh, html.EscapeString(msg))
 }
 
+const killSW = `// 由启动器提供:注销旧的 Service Worker,避免它接管整个站点
+self.addEventListener('install', () => self.skipWaiting());
+self.addEventListener('activate', (event) => {
+  event.waitUntil((async () => {
+    const keys = await caches.keys();
+    await Promise.all(keys.map((k) => caches.delete(k)));
+    await self.registration.unregister();
+    const clients = await self.clients.matchAll({ type: 'window' });
+    clients.forEach((c) => c.navigate(c.url));
+  })());
+});
+`
+
 func serve(entries []entry) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		path := r.URL.Path
+		if (r.Method == http.MethodGet || r.Method == http.MethodHead) && match(cfg.KillServiceWorkers, path) {
+			w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
+			w.Header().Set("Cache-Control", "no-store")
+			w.Write([]byte(killSW))
+			return
+		}
 		// 图标、爬虫之类的请求从不唤醒项目。
 		quiet := path == "/favicon.ico" || path == "/robots.txt" || strings.HasPrefix(path, "/.well-known/") || strings.HasPrefix(path, "/apple-touch-icon")
 		var s *Service
