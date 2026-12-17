@@ -832,7 +832,72 @@ func monitor() {
 	}
 }
 
+// ---- Cron 验证(设置环境变量 CRON_TEST=1 时才启用) ----
+
+// 列出 PATH 里所有叫 crontab 的程序,看平台提供的 crontab 有没有被系统自带的盖住。
+func cronDiagnose() {
+	seen := map[string]bool{}
+	found := 0
+	for _, dir := range filepath.SplitList(os.Getenv("PATH")) {
+		p := filepath.Join(dir, "crontab")
+		if st, err := os.Stat(p); err == nil && !st.IsDir() && !seen[p] {
+			seen[p] = true
+			found++
+			target, _ := filepath.EvalSymlinks(p)
+			log.Printf("[cron] 找到 crontab: %s -> %s", p, target)
+		}
+	}
+	if found == 0 {
+		log.Printf("[cron] PATH 里没有 crontab 命令: PATH=%s", os.Getenv("PATH"))
+	}
+	out, err := exec.Command("crontab", "-l").CombinedOutput()
+	log.Printf("[cron] crontab -l: err=%v 输出=%q", err, strings.TrimSpace(string(out)))
+}
+
+func cronRegister(table string) {
+	cronDiagnose()
+	c := exec.Command("crontab", "-")
+	c.Stdin = strings.NewReader(table)
+	done := make(chan struct{})
+	go func() {
+		out, err := c.CombinedOutput()
+		log.Printf("[cron] 注册任务表: err=%v 输出=%q", err, strings.TrimSpace(string(out)))
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(15 * time.Second):
+		log.Printf("[cron] 注册超时(15 秒无响应)")
+		return
+	}
+	out, err := exec.Command("crontab", "-l").CombinedOutput()
+	log.Printf("[cron] 注册后 crontab -l: err=%v 输出=%q", err, strings.TrimSpace(string(out)))
+}
+
+// 由定时任务调用:只记录一行日志并写入文件,然后退出,不启动任何项目。
+func cronTest() {
+	now := time.Now().UTC().Format(time.RFC3339)
+	wd, _ := os.Getwd()
+	line := fmt.Sprintf("触发时间(UTC)=%s pid=%d uid=%d 目录=%s 已用内存=%dMB 有ADMIN_PASSWORD=%v",
+		now, os.Getpid(), os.Getuid(), wd, usedMB(), os.Getenv("ADMIN_PASSWORD") != "")
+	log.Printf("[cron-test] %s", line)
+	dir := env("DATA_DIR", filepath.Join(env("APP_ROOT", "/app"), "data"))
+	os.MkdirAll(dir, 0o755)
+	f, err := os.OpenFile(filepath.Join(dir, "cron-test.log"), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+	if err != nil {
+		log.Printf("[cron-test] 写文件失败: %v", err)
+		os.Exit(1)
+	}
+	fmt.Fprintln(f, line)
+	f.Close()
+	log.Printf("[cron-test] 已写入 %s/cron-test.log", dir)
+}
+
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "crontest" {
+		cronTest()
+		return
+	}
 	root = env("APP_ROOT", "/app")
 	data = env("DATA_DIR", filepath.Join(root, "data"))
 	raw, err := os.ReadFile(filepath.Join(root, "config", "projects.json"))
@@ -902,6 +967,11 @@ func main() {
 		os.Exit(0)
 	}()
 	go monitor()
+
+	if os.Getenv("CRON_TEST") == "1" {
+		self, _ := os.Executable()
+		go cronRegister(fmt.Sprintf("*/5 * * * * %s crontest\n", self))
+	}
 
 	public := env("PORT", env("LISTEN_PORT", cfg.ListenDefault))
 	log.Printf("启动器就绪,监听 0.0.0.0:%s,项目按需启动", public)
