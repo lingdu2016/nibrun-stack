@@ -834,13 +834,31 @@ func monitor() {
 
 // ---- Cron 验证(设置环境变量 CRON_TEST=1 时才启用) ----
 
-// 列出 PATH 里所有叫 crontab 的程序,看平台提供的 crontab 有没有被系统自带的盖住。
+// 列出 PATH 里所有叫 crontab 的程序,并查看运行身份、1 号进程、挂载和各目录里名字含 cron 的文件。
 func cronDiagnose() {
+	log.Printf("[cron] 运行身份: uid=%d gid=%d euid=%d", os.Getuid(), os.Getgid(), os.Geteuid())
+	if b, err := os.ReadFile("/proc/1/cmdline"); err == nil {
+		log.Printf("[cron] 1 号进程: %q", strings.ReplaceAll(string(b), "\x00", " "))
+	}
+	if b, err := os.ReadFile("/etc/os-release"); err == nil {
+		for _, l := range strings.Split(string(b), "\n") {
+			if strings.HasPrefix(l, "PRETTY_NAME=") {
+				log.Printf("[cron] 当前系统: %s", l)
+			}
+		}
+	}
+	if b, err := os.ReadFile("/proc/mounts"); err == nil {
+		for _, l := range strings.Split(string(b), "\n") {
+			if f := strings.Fields(l); len(f) >= 3 && (f[1] == "/" || f[1] == "/app" || f[1] == "/app/data" || f[2] == "overlay") {
+				log.Printf("[cron] 挂载: %s", l)
+			}
+		}
+	}
 	seen := map[string]bool{}
 	found := 0
 	for _, dir := range filepath.SplitList(os.Getenv("PATH")) {
 		p := filepath.Join(dir, "crontab")
-		if st, err := os.Stat(p); err == nil && !st.IsDir() && !seen[p] {
+		if st, err := os.Lstat(p); err == nil && !st.IsDir() && !seen[p] {
 			seen[p] = true
 			found++
 			target, _ := filepath.EvalSymlinks(p)
@@ -850,8 +868,27 @@ func cronDiagnose() {
 	if found == 0 {
 		log.Printf("[cron] PATH 里没有 crontab 命令: PATH=%s", os.Getenv("PATH"))
 	}
+	for _, dir := range []string{"/usr/local/bin", "/usr/local/sbin", "/usr/bin", "/usr/sbin", "/bin", "/sbin", "/opt", "/mnt", "/run", "/etc"} {
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			continue
+		}
+		for _, e := range entries {
+			if strings.Contains(strings.ToLower(e.Name()), "cron") || strings.Contains(strings.ToLower(e.Name()), "nibrun") {
+				log.Printf("[cron] 发现: %s/%s", dir, e.Name())
+			}
+		}
+	}
 	out, err := exec.Command("crontab", "-l").CombinedOutput()
 	log.Printf("[cron] crontab -l: err=%v 输出=%q", err, strings.TrimSpace(string(out)))
+}
+
+// 每分钟打一行心跳:应用休眠时日志会断档,保持唤醒(如 Always on)时日志不断。
+func aliveHeartbeat() {
+	start := time.Now()
+	for range time.Tick(time.Minute) {
+		log.Printf("[alive] 心跳 UTC=%s 已运行 %d 分钟", time.Now().UTC().Format("15:04:05"), int(time.Since(start).Minutes()))
+	}
 }
 
 func cronRegister(table string) {
@@ -971,6 +1008,7 @@ func main() {
 	if os.Getenv("CRON_TEST") == "1" {
 		self, _ := os.Executable()
 		go cronRegister(fmt.Sprintf("*/5 * * * * %s crontest\n", self))
+		go aliveHeartbeat()
 	}
 
 	public := env("PORT", env("LISTEN_PORT", cfg.ListenDefault))
