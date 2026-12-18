@@ -68,9 +68,12 @@ jobs:
 
       # 安装 Nibrun CLI
       - name: Install Nibrun CLI
-        uses: nibrunhq/setup-cli@v1
+        run: |
+          curl -fsSL https://nibrun.com/install.sh | sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          "$HOME/.local/bin/nib" --version
 
-      # 自动部署到现有 nibrun-stack
+      # 部署到现有 nibrun-stack
       - name: Deploy to Nibrun
         env:
           IMAGE_REF: ghcr.io/${{ github.repository }}@${{ steps.build.outputs.digest }}
