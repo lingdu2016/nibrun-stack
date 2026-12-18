@@ -1,5 +1,7 @@
+
 # 版本来自 versions.env,由 CI 以 --build-arg 传入;本地构建:
-#   docker build $(sed -e '/^#/d' -e '/^$/d' -e 's/^/--build-arg /' versions.env) -t nibrun-stack .
+# docker build $(sed -e '/^#/d' -e '/^$/d' -e 's/^/--build-arg /' versions.env) -t nibrun-stack .
+
 ARG SLASH_IMAGE
 ARG JIMILY_IMAGE
 ARG ANYLISTEN_IMAGE
@@ -64,6 +66,10 @@ RUN apk add --no-cache nodejs icu-data-full tzdata ca-certificates libstdc++ && 
 
 # ---- 在 Alpine 构建阶段执行原有配置检查 ----
 FROM alpine:3.22 AS validate
+
+# 修正：让配置检查阶段也能找到 Node.js
+COPY --from=runtime /rootfs/ /
+
 COPY --from=apps /apps /app/apps
 COPY --from=slash /usr/local/slash/slash /app/apps/slash/slash
 COPY --from=jimily /app/ /app/apps/jimily/
