@@ -89,6 +89,7 @@ type Service struct {
 	WakeWithAuth bool              `json:"wakeWithAuth"` // 带认证信息的请求也可唤醒
 	PostStart    [][]string        `json:"postStart"`    // 项目就绪后执行的命令(如创建账号)
 	Cron         []CronJob         `json:"cron"`         // 可选定时任务;由启动器统一注册
+	CronOnly     bool              `json:"cronOnly"`     // 仅执行 Cron,不注册 HTTP 服务
 
 	group    *Group
 	ignoreRe []*regexp.Regexp
@@ -159,36 +160,46 @@ func check() []string {
 		if !p.Enabled {
 			continue
 		}
-		g := p.Group
-		if g == "" {
-			g = p.Name
+		if p.CronOnly && len(p.Cron) == 0 {
+			errs = append(errs, fmt.Sprintf("%s: cronOnly 项目至少需要一个 Cron 任务", p.Name))
 		}
-		if cfg.Groups[g].MemoryMB <= 0 {
-			errs = append(errs, fmt.Sprintf("%s:请在 groups 里登记 %q 的 memoryMB", p.Name, g))
-		}
-		if p.Port < 1024 || p.Port > 65535 {
-			errs = append(errs, fmt.Sprintf("%s:端口 %d 不合法", p.Name, p.Port))
-		}
-		if o, dup := ports[p.Port]; dup {
-			errs = append(errs, fmt.Sprintf("%s 与 %s 端口重复: %d", p.Name, o, p.Port))
-		}
-		ports[p.Port] = p.Name
-		for _, r := range append([]string{p.Route}, p.Routes...) {
-			_, pat := splitRoute(r)
-			if !strings.HasPrefix(strings.TrimLeft(pat, "=~"), "/") {
-				errs = append(errs, fmt.Sprintf("%s:路径 %q 必须以 /、=/ 或 ~/ 开头", p.Name, r))
+		if !p.CronOnly {
+			g := p.Group
+			if g == "" {
+				g = p.Name
 			}
-			if o, dup := routes[r]; dup {
-				errs = append(errs, fmt.Sprintf("%s 与 %s 路径重复: %s", p.Name, o, r))
+			if cfg.Groups[g].MemoryMB <= 0 {
+				errs = append(errs, fmt.Sprintf("%s:请在 groups 里登记 %q 的 memoryMB", p.Name, g))
 			}
-			routes[r] = p.Name
-		}
-		if st, err := os.Stat(p.binPath()); err != nil || st.Mode()&0o111 == 0 {
-			errs = append(errs, fmt.Sprintf("%s:找不到可执行文件 %s", p.Name, p.binPath()))
-		}
-		for _, expr := range p.IgnoreRegex {
-			if _, err := regexp.Compile(expr); err != nil {
-				errs = append(errs, fmt.Sprintf("%s:正则错误 %q", p.Name, expr))
+			if p.Port < 1024 || p.Port > 65535 {
+				errs = append(errs, fmt.Sprintf("%s:端口 %d 不合法", p.Name, p.Port))
+			}
+			if o, dup := ports[p.Port]; dup {
+				errs = append(errs, fmt.Sprintf("%s 与 %s 端口重复: %d", p.Name, o, p.Port))
+			}
+			ports[p.Port] = p.Name
+			for _, r := range append([]string{p.Route}, p.Routes...) {
+				_, pat := splitRoute(r)
+				if !strings.HasPrefix(strings.TrimLeft(pat, "=~"), "/") {
+					errs = append(errs, fmt.Sprintf("%s:路径 %q 必须以 /、=/ 或 ~/ 开头", p.Name, r))
+				}
+				if o, dup := routes[r]; dup {
+					errs = append(errs, fmt.Sprintf("%s 与 %s 路径重复: %s", p.Name, o, r))
+				}
+				routes[r] = p.Name
+			}
+			if st, err := os.Stat(p.binPath()); err != nil || st.Mode()&0o111 == 0 {
+				errs = append(errs, fmt.Sprintf("%s:找不到可执行文件 %s", p.Name, p.binPath()))
+			}
+			for _, expr := range p.IgnoreRegex {
+				if _, err := regexp.Compile(expr); err != nil {
+					errs = append(errs, fmt.Sprintf("%s:正则错误 %q", p.Name, expr))
+				}
+			}
+			for src := range p.Templates {
+				if _, err := template.New(src).Funcs(template.FuncMap{"env": os.Getenv, "q": func(string) string { return "" }}).ParseFiles(filepath.Join(root, "config", src)); err != nil {
+					errs = append(errs, fmt.Sprintf("%s:模板 %s 有错误: %v", p.Name, src, err))
+				}
 			}
 		}
 		for i, job := range p.Cron {
@@ -199,11 +210,6 @@ func check() []string {
 			bin := cronBinPath(p, job)
 			if st, err := os.Stat(bin); err != nil || st.Mode()&0o111 == 0 {
 				errs = append(errs, fmt.Sprintf("%s:cron[%d] 找不到可执行文件 %s", p.Name, i, bin))
-			}
-		}
-		for src := range p.Templates {
-			if _, err := template.New(src).Funcs(template.FuncMap{"env": os.Getenv, "q": func(string) string { return "" }}).ParseFiles(filepath.Join(root, "config", src)); err != nil {
-				errs = append(errs, fmt.Sprintf("%s:模板 %s 有错误: %v", p.Name, src, err))
 			}
 		}
 	}
@@ -1140,7 +1146,7 @@ func main() {
 	byName := map[string]*Group{}
 	var services []*Service
 	for _, s := range cfg.Projects {
-		if !s.Enabled {
+		if !s.Enabled || s.CronOnly {
 			continue
 		}
 		name := s.Group

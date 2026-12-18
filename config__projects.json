@@ -180,17 +180,7 @@
       ],
       "env": {
         "GOGC": "50"
-      },
-      "cron": [
-        {
-          "schedule": "*/10 * * * *",
-          "bin": "/bin/sh",
-          "args": [
-            "-c",
-            "date -u '+%Y-%m-%dT%H:%M:%SZ' >> ${DATA}/slash/cron-test.log"
-          ]
-        }
-      ]
+      }
     },
     {
       "name": "jimily",
@@ -262,6 +252,48 @@
         "ALLOW_PUBLIC_DIR": "${DATA}/files",
         "NODE_OPTIONS": "--max-old-space-size=80 --max-semi-space-size=2"
       }
+    },
+    {
+      "name": "rclone-backup",
+      "enabled": true,
+      "cronOnly": true,
+      "requireEnv": {
+        "KOOFR_USER": 1,
+        "KOOFR_PASSWORD": 8
+      },
+      "env": {
+        "RCLONE_CONFIG_KOOFR_TYPE": "koofr",
+        "RCLONE_CONFIG_KOOFR_PROVIDER": "koofr",
+        "RCLONE_CONFIG_KOOFR_USER": "${KOOFR_USER}",
+        "RCLONE_CONFIG_KOOFR_PASSWORD": "${KOOFR_PASSWORD}"
+      },
+      "cron": [
+        {
+          "schedule": "0 19 * * *",
+          "bin": "/app/apps/rclone/rclone",
+          "args": [
+            "--log-level",
+            "INFO",
+            "--log-file",
+            "${DATA}/rclone-backup/backup.log",
+            "copy",
+            "${DATA}",
+            "koofr:nibrun-backup",
+            "--exclude",
+            "rclone-backup/**",
+            "--transfers",
+            "2",
+            "--checkers",
+            "4",
+            "--retries",
+            "3",
+            "--low-level-retries",
+            "10",
+            "--stats",
+            "1m"
+          ]
+        }
+      ]
     }
   ]
 }
