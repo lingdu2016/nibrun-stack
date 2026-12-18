@@ -26,14 +26,14 @@ import (
 )
 
 type Config struct {
-	ListenDefault string            `json:"listenDefault"`
-	SharedDir     string            `json:"sharedDir"`
+	ListenDefault string `json:"listenDefault"`
+	SharedDir     string `json:"sharedDir"`
 	// 这些路径由启动器直接回复一段"自我注销"的 Service Worker 脚本。
 	// ntfy 的网页端总会在 /sw.js 注册一个管辖整个站点的 Service Worker,
 	// 会让根路径上别的项目(如 Slash)的页面被替换成 ntfy。
-	KillServiceWorkers []string `json:"killServiceWorkers"`
-	Defaults      map[string]string `json:"defaults"`
-	Limits        struct {
+	KillServiceWorkers []string          `json:"killServiceWorkers"`
+	Defaults           map[string]string `json:"defaults"`
+	Limits             struct {
 		TotalMB              int  `json:"totalMB"`
 		IdleSeconds          int  `json:"idleSeconds"`
 		StartTimeoutSeconds  int  `json:"startTimeoutSeconds"`
@@ -50,14 +50,14 @@ type Config struct {
 }
 
 type Service struct {
-	Name       string            `json:"name"`
-	Enabled    bool              `json:"enabled"`
-	Group      string            `json:"group"`
-	Port       int               `json:"port"`
-	Route      string            `json:"route"`
-	Routes     []string          `json:"routes"`  // 额外路径;以 "=" 开头表示精确匹配(如 "=/")
-	Bin        string            `json:"bin"`     // apps/<名称>/ 下的可执行文件,默认与项目同名
-	Workdir    string            `json:"workdir"` // "app" 表示在程序目录运行,默认在 data/<名称>
+	Name       string   `json:"name"`
+	Enabled    bool     `json:"enabled"`
+	Group      string   `json:"group"`
+	Port       int      `json:"port"`
+	Route      string   `json:"route"`
+	Routes     []string `json:"routes"`  // 额外路径;以 "=" 开头表示精确匹配(如 "=/")
+	Bin        string   `json:"bin"`     // apps/<名称>/ 下的可执行文件,默认与项目同名
+	Workdir    string   `json:"workdir"` // "app" 表示在程序目录运行,默认在 data/<名称>
 	// 转发前去掉 route 前缀(项目本身不支持子路径,但网页资源用相对路径时可用)
 	StripPrefix bool `json:"stripPrefix"`
 	// 这些环境变量如果写成了带路径的网址(如 https://域名/app),自动只保留 https://域名
@@ -81,14 +81,14 @@ type Service struct {
 	WakeWithAuth bool              `json:"wakeWithAuth"` // 带认证信息的请求也可唤醒
 	PostStart    [][]string        `json:"postStart"`    // 项目就绪后执行的命令(如创建账号)
 
-	group   *Group
+	group    *Group
 	ignoreRe []*regexp.Regexp
-	proxy   *httputil.ReverseProxy
-	cmd     *exec.Cmd // 以下字段由 mu 保护
-	done    chan struct{}
-	ready   bool
-	crashes []time.Time
-	blocked time.Time
+	proxy    *httputil.ReverseProxy
+	cmd      *exec.Cmd // 以下字段由 mu 保护
+	done     chan struct{}
+	ready    bool
+	crashes  []time.Time
+	blocked  time.Time
 }
 
 type Group struct {
@@ -834,7 +834,60 @@ func monitor() {
 
 // ---- Cron 验证(设置环境变量 CRON_TEST=1 时才启用) ----
 
-// 列出 PATH 里所有叫 crontab 的程序,并查看运行身份、1 号进程、挂载和各目录里名字含 cron 的文件。
+func describePath(p string) string {
+	linfo, err := os.Lstat(p)
+	if err != nil {
+		return fmt.Sprintf("不存在(%v)", err)
+	}
+	mode := linfo.Mode()
+	uid := uint32(0)
+	gid := uint32(0)
+	if st, ok := linfo.Sys().(*syscall.Stat_t); ok {
+		uid, gid = st.Uid, st.Gid
+	}
+	info := fmt.Sprintf("mode=%v(%#o) uid=%d gid=%d", mode, mode.Perm(), uid, gid)
+	if mode&os.ModeSymlink != 0 {
+		link, _ := os.Readlink(p)
+		target, _ := filepath.EvalSymlinks(p)
+		info += fmt.Sprintf(" link=%q -> %q", link, target)
+		if tinfo, err := os.Stat(p); err == nil {
+			tuid, tgid := uint32(0), uint32(0)
+			if tst, ok := tinfo.Sys().(*syscall.Stat_t); ok {
+				tuid, tgid = tst.Uid, tst.Gid
+			}
+			info += fmt.Sprintf(" target_mode=%v(%#o) target_uid=%d target_gid=%d", tinfo.Mode(), tinfo.Mode().Perm(), tuid, tgid)
+		}
+	}
+	return info
+}
+
+func walkMatch(rootDir, needle string, maxDepth int, limit int) []string {
+	var hits []string
+	baseDepth := strings.Count(filepath.Clean(rootDir), string(os.PathSeparator))
+	_ = filepath.WalkDir(rootDir, func(path string, d os.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		depth := strings.Count(filepath.Clean(path), string(os.PathSeparator)) - baseDepth
+		if depth > maxDepth {
+			if d.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		name := strings.ToLower(d.Name())
+		if strings.Contains(name, needle) {
+			hits = append(hits, path)
+			if len(hits) >= limit {
+				return filepath.SkipAll
+			}
+		}
+		return nil
+	})
+	return hits
+}
+
+// 列出 PATH 里所有叫 crontab 的程序,并查看运行身份、1 号进程、挂载、权限集、分层对比和含 cron/nibrun 的文件。
 func cronDiagnose() {
 	log.Printf("[cron] 运行身份: uid=%d gid=%d euid=%d", os.Getuid(), os.Getgid(), os.Geteuid())
 	if b, err := os.ReadFile("/proc/1/cmdline"); err == nil {
@@ -847,10 +900,25 @@ func cronDiagnose() {
 			}
 		}
 	}
+	if b, err := os.ReadFile("/proc/self/status"); err == nil {
+		for _, l := range strings.Split(string(b), "\n") {
+			if strings.HasPrefix(l, "NoNewPrivs:") || strings.HasPrefix(l, "Cap") || strings.HasPrefix(l, "Uid:") || strings.HasPrefix(l, "Gid:") {
+				log.Printf("[cron] 进程状态: %s", l)
+			}
+		}
+	}
 	if b, err := os.ReadFile("/proc/mounts"); err == nil {
 		for _, l := range strings.Split(string(b), "\n") {
-			if f := strings.Fields(l); len(f) >= 3 && (f[1] == "/" || f[1] == "/app" || f[1] == "/app/data" || f[2] == "overlay") {
-				log.Printf("[cron] 挂载: %s", l)
+			f := strings.Fields(l)
+			if len(f) >= 4 && (f[1] == "/" || f[1] == "/app" || f[1] == "/app/data" || f[2] == "overlay" || strings.HasPrefix(f[1], "/mnt")) {
+				hasNosuid := false
+				for _, opt := range strings.Split(f[3], ",") {
+					if opt == "nosuid" {
+						hasNosuid = true
+						break
+					}
+				}
+				log.Printf("[cron] 挂载: %s (nosuid=%v)", l, hasNosuid)
 			}
 		}
 	}
@@ -861,12 +929,19 @@ func cronDiagnose() {
 		if st, err := os.Lstat(p); err == nil && !st.IsDir() && !seen[p] {
 			seen[p] = true
 			found++
-			target, _ := filepath.EvalSymlinks(p)
-			log.Printf("[cron] 找到 crontab: %s -> %s", p, target)
+			log.Printf("[cron] 找到 crontab: %s -> %s", p, describePath(p))
 		}
 	}
 	if found == 0 {
 		log.Printf("[cron] PATH 里没有 crontab 命令: PATH=%s", os.Getenv("PATH"))
+	}
+	for _, rel := range []string{"usr/bin/crontab", "bin/crontab", "usr/sbin/crond", "bin/busybox", "etc/crontabs"} {
+		log.Printf("[cron] 分层对比 %s | overlay=%s | layer0=%s | base=%s",
+			rel,
+			describePath("/"+rel),
+			describePath("/mnt/layers/0/"+rel),
+			describePath("/mnt/base/"+rel),
+		)
 	}
 	for _, dir := range []string{"/usr/local/bin", "/usr/local/sbin", "/usr/bin", "/usr/sbin", "/bin", "/sbin", "/opt", "/mnt", "/run", "/etc"} {
 		entries, err := os.ReadDir(dir)
@@ -874,8 +949,20 @@ func cronDiagnose() {
 			continue
 		}
 		for _, e := range entries {
-			if strings.Contains(strings.ToLower(e.Name()), "cron") || strings.Contains(strings.ToLower(e.Name()), "nibrun") {
-				log.Printf("[cron] 发现: %s/%s", dir, e.Name())
+			low := strings.ToLower(e.Name())
+			if strings.Contains(low, "cron") || strings.Contains(low, "nibrun") {
+				log.Printf("[cron] 发现: %s/%s (%s)", dir, e.Name(), describePath(filepath.Join(dir, e.Name())))
+			}
+		}
+	}
+	for _, base := range []string{"/mnt/base", "/mnt/layers/0", "/mnt"} {
+		if _, err := os.Stat(base); err != nil {
+			continue
+		}
+		for _, needle := range []string{"cron", "nibrun"} {
+			hits := walkMatch(base, needle, 4, 30)
+			if len(hits) > 0 {
+				log.Printf("[cron] %s 匹配 %q: %s", base, needle, strings.Join(hits, ", "))
 			}
 		}
 	}
