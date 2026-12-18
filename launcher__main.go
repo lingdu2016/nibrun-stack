@@ -3,6 +3,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"html"
@@ -49,15 +50,22 @@ type Config struct {
 	Projects []*Service `json:"projects"`
 }
 
+type CronJob struct {
+	Schedule string            `json:"schedule"` // 标准五段 Cron 表达式
+	Bin      string            `json:"bin"`      // 可选;相对路径以 apps/<项目名>/ 为基准
+	Args     []string          `json:"args"`
+	Env      map[string]string `json:"env"`
+}
+
 type Service struct {
-	Name       string   `json:"name"`
-	Enabled    bool     `json:"enabled"`
-	Group      string   `json:"group"`
-	Port       int      `json:"port"`
-	Route      string   `json:"route"`
-	Routes     []string `json:"routes"`  // 额外路径;以 "=" 开头表示精确匹配(如 "=/")
-	Bin        string   `json:"bin"`     // apps/<名称>/ 下的可执行文件,默认与项目同名
-	Workdir    string   `json:"workdir"` // "app" 表示在程序目录运行,默认在 data/<名称>
+	Name    string   `json:"name"`
+	Enabled bool     `json:"enabled"`
+	Group   string   `json:"group"`
+	Port    int      `json:"port"`
+	Route   string   `json:"route"`
+	Routes  []string `json:"routes"`  // 额外路径;以 "=" 开头表示精确匹配(如 "=/")
+	Bin     string   `json:"bin"`     // apps/<名称>/ 下的可执行文件,默认与项目同名
+	Workdir string   `json:"workdir"` // "app" 表示在程序目录运行,默认在 data/<名称>
 	// 转发前去掉 route 前缀(项目本身不支持子路径,但网页资源用相对路径时可用)
 	StripPrefix bool `json:"stripPrefix"`
 	// 这些环境变量如果写成了带路径的网址(如 https://域名/app),自动只保留 https://域名
@@ -80,6 +88,7 @@ type Service struct {
 	IgnoreRegex  []string          `json:"ignoreRegex"`  // 同 ignore,按正则匹配
 	WakeWithAuth bool              `json:"wakeWithAuth"` // 带认证信息的请求也可唤醒
 	PostStart    [][]string        `json:"postStart"`    // 项目就绪后执行的命令(如创建账号)
+	Cron         []CronJob         `json:"cron"`         // 可选定时任务;由启动器统一注册
 
 	group    *Group
 	ignoreRe []*regexp.Regexp
@@ -180,6 +189,16 @@ func check() []string {
 		for _, expr := range p.IgnoreRegex {
 			if _, err := regexp.Compile(expr); err != nil {
 				errs = append(errs, fmt.Sprintf("%s:正则错误 %q", p.Name, expr))
+			}
+		}
+		for i, job := range p.Cron {
+			if err := validateCronSchedule(job.Schedule); err != nil {
+				errs = append(errs, fmt.Sprintf("%s:cron[%d]: %v", p.Name, i, err))
+				continue
+			}
+			bin := cronBinPath(p, job)
+			if st, err := os.Stat(bin); err != nil || st.Mode()&0o111 == 0 {
+				errs = append(errs, fmt.Sprintf("%s:cron[%d] 找不到可执行文件 %s", p.Name, i, bin))
 			}
 		}
 		for src := range p.Templates {
@@ -887,141 +906,208 @@ func walkMatch(rootDir, needle string, maxDepth int, limit int) []string {
 	return hits
 }
 
-// 列出 PATH 里所有叫 crontab 的程序,并查看运行身份、1 号进程、挂载、权限集、分层对比和含 cron/nibrun 的文件。
-func cronDiagnose() {
-	log.Printf("[cron] 运行身份: uid=%d gid=%d euid=%d", os.Getuid(), os.Getgid(), os.Geteuid())
-	if b, err := os.ReadFile("/proc/1/cmdline"); err == nil {
-		log.Printf("[cron] 1 号进程: %q", strings.ReplaceAll(string(b), "\x00", " "))
+const (
+	cronBegin = "# BEGIN NIBRUN-STACK MANAGED CRON"
+	cronEnd   = "# END NIBRUN-STACK MANAGED CRON"
+)
+
+func validateCronSchedule(schedule string) error {
+	if strings.ContainsAny(schedule, "\r\n") {
+		return fmt.Errorf("schedule 不能包含换行符")
 	}
-	if b, err := os.ReadFile("/etc/os-release"); err == nil {
-		for _, l := range strings.Split(string(b), "\n") {
-			if strings.HasPrefix(l, "PRETTY_NAME=") {
-				log.Printf("[cron] 当前系统: %s", l)
+	if len(strings.Fields(schedule)) != 5 {
+		return fmt.Errorf("schedule 必须是五段 Cron 表达式")
+	}
+	return nil
+}
+
+func cronBinPath(s *Service, job CronJob) string {
+	if job.Bin == "" {
+		return s.binPath()
+	}
+	if filepath.IsAbs(job.Bin) {
+		return job.Bin
+	}
+	return filepath.Join(root, "apps", s.Name, job.Bin)
+}
+
+func shellQuote(v string) string {
+	return "'" + strings.ReplaceAll(v, "'", "'\"'\"'") + "'"
+}
+
+// 只替换启动器自己的区块,保留用户和平台写入的其他 Cron 任务。
+func replaceManagedCron(existing, managed string) (string, error) {
+	lines := strings.Split(strings.TrimRight(existing, "\n"), "\n")
+	if len(lines) == 1 && lines[0] == "" {
+		lines = nil
+	}
+	begin, end := -1, -1
+	for i, line := range lines {
+		switch line {
+		case cronBegin:
+			if begin >= 0 || end >= 0 {
+				return "", fmt.Errorf("crontab 管理区块标记重复或顺序错误")
 			}
-		}
-	}
-	if b, err := os.ReadFile("/proc/self/status"); err == nil {
-		for _, l := range strings.Split(string(b), "\n") {
-			if strings.HasPrefix(l, "NoNewPrivs:") || strings.HasPrefix(l, "Cap") || strings.HasPrefix(l, "Uid:") || strings.HasPrefix(l, "Gid:") {
-				log.Printf("[cron] 进程状态: %s", l)
+			begin = i
+		case cronEnd:
+			if begin < 0 || end >= 0 {
+				return "", fmt.Errorf("crontab 管理区块结束标记异常")
 			}
+			end = i
 		}
 	}
-	if b, err := os.ReadFile("/proc/mounts"); err == nil {
-		for _, l := range strings.Split(string(b), "\n") {
-			f := strings.Fields(l)
-			if len(f) >= 4 && (f[1] == "/" || f[1] == "/app" || f[1] == "/app/data" || f[2] == "overlay" || strings.HasPrefix(f[1], "/mnt")) {
-				hasNosuid := false
-				for _, opt := range strings.Split(f[3], ",") {
-					if opt == "nosuid" {
-						hasNosuid = true
-						break
-					}
-				}
-				log.Printf("[cron] 挂载: %s (nosuid=%v)", l, hasNosuid)
-			}
-		}
+	if (begin >= 0) != (end >= 0) || (begin >= 0 && end < begin) {
+		return "", fmt.Errorf("crontab 管理区块标记不完整")
 	}
-	seen := map[string]bool{}
-	found := 0
-	for _, dir := range filepath.SplitList(os.Getenv("PATH")) {
-		p := filepath.Join(dir, "crontab")
-		if st, err := os.Lstat(p); err == nil && !st.IsDir() && !seen[p] {
-			seen[p] = true
-			found++
-			log.Printf("[cron] 找到 crontab: %s -> %s", p, describePath(p))
-		}
+	if begin >= 0 {
+		lines = append(lines[:begin], lines[end+1:]...)
 	}
-	if found == 0 {
-		log.Printf("[cron] PATH 里没有 crontab 命令: PATH=%s", os.Getenv("PATH"))
+	base := strings.TrimRight(strings.Join(lines, "\n"), "\n")
+	managed = strings.TrimSpace(managed)
+	if managed == "" {
+		if base == "" {
+			return "", nil
+		}
+		return base + "\n", nil
 	}
-	for _, rel := range []string{"usr/bin/crontab", "bin/crontab", "usr/sbin/crond", "bin/busybox", "etc/crontabs"} {
-		log.Printf("[cron] 分层对比 %s | overlay=%s | layer0=%s | base=%s",
-			rel,
-			describePath("/"+rel),
-			describePath("/mnt/layers/0/"+rel),
-			describePath("/mnt/base/"+rel),
-		)
+	block := cronBegin + "\n" + managed + "\n" + cronEnd
+	if base == "" {
+		return block + "\n", nil
 	}
-	for _, dir := range []string{"/usr/local/bin", "/usr/local/sbin", "/usr/bin", "/usr/sbin", "/bin", "/sbin", "/opt", "/mnt", "/run", "/etc"} {
-		entries, err := os.ReadDir(dir)
-		if err != nil {
-			continue
-		}
-		for _, e := range entries {
-			low := strings.ToLower(e.Name())
-			if strings.Contains(low, "cron") || strings.Contains(low, "nibrun") {
-				log.Printf("[cron] 发现: %s/%s (%s)", dir, e.Name(), describePath(filepath.Join(dir, e.Name())))
-			}
-		}
-	}
-	for _, base := range []string{"/mnt/base", "/mnt/layers/0", "/mnt"} {
-		if _, err := os.Stat(base); err != nil {
-			continue
-		}
-		for _, needle := range []string{"cron", "nibrun"} {
-			hits := walkMatch(base, needle, 4, 30)
-			if len(hits) > 0 {
-				log.Printf("[cron] %s 匹配 %q: %s", base, needle, strings.Join(hits, ", "))
-			}
-		}
+	return base + "\n\n" + block + "\n", nil
+}
+
+func readCrontab() (string, error) {
+	if _, err := exec.LookPath("crontab"); err != nil {
+		return "", fmt.Errorf("找不到 crontab 命令: %w", err)
 	}
 	out, err := exec.Command("crontab", "-l").CombinedOutput()
-	log.Printf("[cron] crontab -l: err=%v 输出=%q", err, strings.TrimSpace(string(out)))
-}
-
-// 每分钟打一行心跳:应用休眠时日志会断档,保持唤醒(如 Always on)时日志不断。
-func aliveHeartbeat() {
-	start := time.Now()
-	for range time.Tick(time.Minute) {
-		log.Printf("[alive] 心跳 UTC=%s 已运行 %d 分钟", time.Now().UTC().Format("15:04:05"), int(time.Since(start).Minutes()))
+	if err == nil {
+		return string(out), nil
 	}
-}
-
-func cronRegister(table string) {
-	cronDiagnose()
-	c := exec.Command("crontab", "-")
-	c.Stdin = strings.NewReader(table)
-	done := make(chan struct{})
-	go func() {
-		out, err := c.CombinedOutput()
-		log.Printf("[cron] 注册任务表: err=%v 输出=%q", err, strings.TrimSpace(string(out)))
-		close(done)
-	}()
-	select {
-	case <-done:
-	case <-time.After(15 * time.Second):
-		log.Printf("[cron] 注册超时(15 秒无响应)")
-		return
+	if strings.Contains(strings.ToLower(string(out)), "no crontab") {
+		return "", nil
 	}
-	out, err := exec.Command("crontab", "-l").CombinedOutput()
-	log.Printf("[cron] 注册后 crontab -l: err=%v 输出=%q", err, strings.TrimSpace(string(out)))
+	return "", fmt.Errorf("读取 crontab 失败: %w: %s", err, strings.TrimSpace(string(out)))
 }
 
-// 由定时任务调用:只记录一行日志并写入文件,然后退出,不启动任何项目。
-func cronTest() {
-	now := time.Now().UTC().Format(time.RFC3339)
-	wd, _ := os.Getwd()
-	line := fmt.Sprintf("触发时间(UTC)=%s pid=%d uid=%d 目录=%s 已用内存=%dMB 有ADMIN_PASSWORD=%v",
-		now, os.Getpid(), os.Getuid(), wd, usedMB(), os.Getenv("ADMIN_PASSWORD") != "")
-	log.Printf("[cron-test] %s", line)
-	dir := env("DATA_DIR", filepath.Join(env("APP_ROOT", "/app"), "data"))
-	os.MkdirAll(dir, 0o755)
-	f, err := os.OpenFile(filepath.Join(dir, "cron-test.log"), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+func registerProjectCrons() error {
+	var entries []string
+	self, err := os.Executable()
 	if err != nil {
-		log.Printf("[cron-test] 写文件失败: %v", err)
-		os.Exit(1)
+		return fmt.Errorf("获取启动器路径失败: %w", err)
 	}
-	fmt.Fprintln(f, line)
-	f.Close()
-	log.Printf("[cron-test] 已写入 %s/cron-test.log", dir)
+	self, err = filepath.Abs(self)
+	if err != nil {
+		return err
+	}
+	for _, s := range cfg.Projects {
+		if !s.Enabled {
+			continue
+		}
+		for i, job := range s.Cron {
+			if err := validateCronSchedule(job.Schedule); err != nil {
+				return fmt.Errorf("项目 %s cron[%d]: %w", s.Name, i, err)
+			}
+			command := strings.Join([]string{
+				shellQuote(self), "cron", shellQuote(s.Name), strconv.Itoa(i),
+			}, " ")
+			entries = append(entries, job.Schedule+" "+command)
+		}
+	}
+	existing, err := readCrontab()
+	if err != nil {
+		return err
+	}
+	managed := strings.Join(entries, "\n")
+	next, err := replaceManagedCron(existing, managed)
+	if err != nil {
+		return err
+	}
+	if next == existing {
+		log.Printf("[cron] 任务表没有变化,跳过更新")
+		return nil
+	}
+	if next == "" {
+		out, err := exec.Command("crontab", "-r").CombinedOutput()
+		if err != nil && !strings.Contains(strings.ToLower(string(out)), "no crontab") {
+			return fmt.Errorf("清理启动器 Cron 失败: %w: %s", err, strings.TrimSpace(string(out)))
+		}
+		log.Printf("[cron] 已移除启动器管理的任务,保留其他任务")
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "crontab", "-")
+	cmd.Stdin = strings.NewReader(next)
+	out, err := cmd.CombinedOutput()
+	if ctx.Err() == context.DeadlineExceeded {
+		return fmt.Errorf("写入 crontab 超时")
+	}
+	if err != nil {
+		return fmt.Errorf("更新 crontab 失败: %w: %s", err, strings.TrimSpace(string(out)))
+	}
+	log.Printf("[cron] 已注册 %d 个项目定时任务", len(entries))
+	return nil
+}
+
+func runProjectCron(project string, index int) error {
+	var service *Service
+	for _, s := range cfg.Projects {
+		if s.Name == project && s.Enabled {
+			service = s
+			break
+		}
+	}
+	if service == nil {
+		return fmt.Errorf("找不到启用的项目 %q", project)
+	}
+	if index < 0 || index >= len(service.Cron) {
+		return fmt.Errorf("项目 %s 不存在 cron[%d]", project, index)
+	}
+	job := service.Cron[index]
+	if err := validateCronSchedule(job.Schedule); err != nil {
+		return err
+	}
+	if err := prepare(service); err != nil {
+		return fmt.Errorf("准备项目 %s 失败: %w", project, err)
+	}
+	lockPath := filepath.Join(data, service.Name, fmt.Sprintf(".cron-%d.lock", index))
+	lock, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
+	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		if err == syscall.EWOULDBLOCK || err == syscall.EAGAIN {
+			log.Printf("[cron] 跳过 %s[%d]: 上一次任务尚未结束", project, index)
+			return nil
+		}
+		return fmt.Errorf("获取任务锁失败: %w", err)
+	}
+	defer syscall.Flock(int(lock.Fd()), syscall.LOCK_UN)
+
+	bin := cronBinPath(service, job)
+	args := make([]string, len(job.Args))
+	for i, arg := range job.Args {
+		args[i] = expand(arg)
+	}
+	cmd := exec.Command(bin, args...)
+	cmd.Dir = service.workDir()
+	cmd.Env = service.environ()
+	for k, v := range job.Env {
+		cmd.Env = append(cmd.Env, k+"="+expand(v))
+	}
+	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
+	log.Printf("[cron] 开始执行 %s[%d]: %s %s", project, index, bin, strings.Join(args, " "))
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("项目 %s cron[%d] 执行失败: %w", project, index, err)
+	}
+	log.Printf("[cron] 完成 %s[%d]", project, index)
+	return nil
 }
 
 func main() {
-	if len(os.Args) > 1 && os.Args[1] == "crontest" {
-		cronTest()
-		return
-	}
 	root = env("APP_ROOT", "/app")
 	data = env("DATA_DIR", filepath.Join(root, "data"))
 	raw, err := os.ReadFile(filepath.Join(root, "config", "projects.json"))
@@ -1041,6 +1127,14 @@ func main() {
 		if os.Getenv(k) == "" {
 			os.Setenv(k, v)
 		}
+	}
+	if len(os.Args) == 4 && os.Args[1] == "cron" {
+		index, err := strconv.Atoi(os.Args[3])
+		must(err)
+		if err := runProjectCron(os.Args[2], index); err != nil {
+			log.Fatal(err)
+		}
+		return
 	}
 
 	byName := map[string]*Group{}
@@ -1092,10 +1186,8 @@ func main() {
 	}()
 	go monitor()
 
-	if os.Getenv("CRON_TEST") == "1" {
-		self, _ := os.Executable()
-		go cronRegister(fmt.Sprintf("*/5 * * * * %s crontest\n", self))
-		go aliveHeartbeat()
+	if err := registerProjectCrons(); err != nil {
+		log.Printf("[cron] 注册项目定时任务失败: %v", err)
 	}
 
 	public := env("PORT", env("LISTEN_PORT", cfg.ListenDefault))

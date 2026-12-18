@@ -180,7 +180,17 @@
       ],
       "env": {
         "GOGC": "50"
-      }
+      },
+      "cron": [
+        {
+          "schedule": "*/10 * * * *",
+          "bin": "/bin/sh",
+          "args": [
+            "-c",
+            "date -u '+%Y-%m-%dT%H:%M:%SZ' >> ${DATA}/slash/cron-test.log"
+          ]
+        }
+      ]
     },
     {
       "name": "jimily",

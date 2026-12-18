@@ -9,7 +9,7 @@ FROM ${SLASH_IMAGE} AS slash
 FROM ${JIMILY_IMAGE} AS jimily
 FROM ${ANYLISTEN_IMAGE} AS anylisten
 
-# ---- 还原文件名:仓库里文件名中的 "__" 代表文件夹,如 config__projects.json -> config/projects.json ----
+# ---- 还原文件名:仓库里文件名中的 "__" 代表文件夹 ----
 FROM alpine:3.22 AS restore
 WORKDIR /in
 COPY *__* ./
@@ -22,13 +22,13 @@ RUN mkdir -p /out/launcher /out/config && \
       cp -r "$f" "$dest"; \
     done
 
-# ---- 启动器 ----
+# ---- 编译 Go 启动器(静态二进制) ----
 FROM golang:1.25-alpine AS launcher
 WORKDIR /src
 COPY --from=restore /out/launcher/ .
 RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/launcher .
 
-# ---- 有程序包的项目:直接下载(都是静态程序,可在 Alpine 上运行) ----
+# ---- 下载静态项目 ----
 FROM alpine:3.22 AS apps
 RUN apk add --no-cache curl
 ARG SONGLOFT_VERSION
@@ -47,10 +47,23 @@ RUN set -eux; \
       | tar xz -C /apps/ntfy --strip-components=1 ntfy_${NTFY_VERSION#v}_linux_amd64/ntfy; \
     chmod +x /apps/songloft/songloft /apps/filebrowser/filebrowser /apps/ntfy/ntfy
 
-# ---- 最终镜像(Alpine:Jimily 和 any-listen 的官方镜像也是 Alpine,可直接取用) ----
-FROM alpine:3.22
-# nodejs 供 Jimily、any-listen 使用;icu-data-full 是 any-listen 要求的
-RUN apk add --no-cache nodejs icu-data-full tzdata ca-certificates libstdc++
+# ---- 单独准备 Node.js 运行依赖,不把 Alpine/BusyBox 带入最终镜像 ----
+FROM alpine:3.22 AS runtime
+RUN apk add --no-cache nodejs icu-data-full tzdata ca-certificates libstdc++ && \
+    mkdir -p /rootfs/usr/bin && \
+    cp /usr/bin/node /rootfs/usr/bin/node && \
+    ldd /usr/bin/node | awk '{ for (i = 1; i <= NF; i++) if ($i ~ /^\//) print $i }' | sort -u | while read -r f; do \
+      [ -f "$f" ] || continue; \
+      mkdir -p "/rootfs$(dirname "$f")"; \
+      cp -L "$f" "/rootfs$f"; \
+    done && \
+    mkdir -p /rootfs/usr/share /rootfs/etc && \
+    cp -a /usr/share/icu /rootfs/usr/share/icu && \
+    cp -a /usr/share/zoneinfo /rootfs/usr/share/zoneinfo && \
+    cp -a /etc/ssl /rootfs/etc/ssl
+
+# ---- 在 Alpine 构建阶段执行原有配置检查 ----
+FROM alpine:3.22 AS validate
 COPY --from=apps /apps /app/apps
 COPY --from=slash /usr/local/slash/slash /app/apps/slash/slash
 COPY --from=jimily /app/ /app/apps/jimily/
@@ -58,7 +71,14 @@ COPY --from=anylisten /server/ /app/apps/anylisten/
 COPY --from=launcher /out/launcher /app/launcher/launcher
 COPY --from=restore /out/config /app/config
 RUN mkdir -p /app/data && /app/launcher/launcher -check
-VOLUME /app/data
+
+# ---- 最终镜像不包含 Alpine/BusyBox,由 Nibrun 基础环境提供 crontab ----
+FROM scratch
+COPY --from=validate /app /app
+COPY --from=runtime /rootfs/ /
+
+ENV PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 WORKDIR /app
+VOLUME /app/data
 EXPOSE 58091
 ENTRYPOINT ["/app/launcher/launcher"]
